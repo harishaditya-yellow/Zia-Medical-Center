@@ -337,7 +337,7 @@
   <!-- Header -->
   <header class="brand">
     <div class="logo" id="logoWrap">
-      <img id="logoImg" alt="Zia Medical Center" onerror="this.parentNode.innerHTML='&lt;div class=&quot;logo-fallback&quot; aria-label=&quot;Zia Medical Center&quot;&gt;ZIA&lt;/div&gt;'" src="https://ziamedicalcenter.com/wp-content/uploads/2019/04/cropped-dubai-medical-center-e1665321059928.png">
+      <img id="logoImg" alt="Zia Medical Center" onerror="this.onerror=null;if(this.parentNode)this.parentNode.innerHTML='&lt;div class=&quot;logo-fallback&quot; aria-label=&quot;Zia Medical Center&quot;&gt;ZIA&lt;/div&gt;'" src="https://ziamedicalcenter.com/wp-content/uploads/2019/04/cropped-dubai-medical-center-e1665321059928.png">
     </div>
     <div class="brand-text">
       <h1>Appointment Desk</h1>
@@ -499,19 +499,12 @@
    CONFIGURATION — edit here
    ========================================================= */
 const CONFIG = {
-  botId:    "x1789985305765",
   tags:     ["Booked"],
 
-  // Step 1: fetch the CDP user by phone number to get its id
-  lookup: {
-    apiBase: "https://r4.nexus.yellow.ai",
-    apiKey:  "y4KlT_yaGbJH6ldXZfIqEE0rrvVQnK11_KujuI8P"
-  },
-  // Step 2: update that user's tags using the id from step 1
-  tagging: {
-    apiBase: "https://r4.cloud.yellow.ai",
-    apiKey:  "luOJHnxgNhCBgzmQC415W7X5f2TH4R_u2iOYlxvz"
-  },
+  // Booking proxy (Cloudflare Worker) — it looks up the CDP user by phone,
+  // then tags that user's id as "Booked". The API keys live in the Worker,
+  // not here. Paste your Worker URL below after deploying it.
+  proxyUrl: "https://zia-booking-proxy.YOUR-SUBDOMAIN.workers.dev",
   requestTimeoutMs: 15000,
 
   storageKey: "zia_appointments_v1",
@@ -552,55 +545,34 @@ const DEPARTMENTS = {
 /* =========================================================
    API — tag user as "Booked" in Yellow.ai CDP
    ========================================================= */
-/* Shared fetch wrapper: timeout + readable errors prefixed with the step name */
-async function apiRequest(step, url, options){
+/* Asks the proxy to run lookup → tag. Returns the CDP id that was tagged,
+   e.g. "x1789985305765_M1xfG6ObthARDShdLctOZ". */
+async function tagUserBooked(phone){
+  if(!CONFIG.proxyUrl || CONFIG.proxyUrl.includes("YOUR-SUBDOMAIN")){
+    throw new Error("Booking proxy URL not set in CONFIG.proxyUrl");
+  }
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), CONFIG.requestTimeoutMs);
+  let res, body = null;
   try{
-    const res = await fetch(url, { ...options, signal: ctrl.signal });
-    if(!res.ok){
-      let detail = "";
-      try{ detail = (await res.text()).slice(0,140); }catch(_){}
-      throw new Error(`${step}: HTTP ${res.status}${detail ? " – " + detail : ""}`);
-    }
-    try{ return await res.json(); }catch(_){ return {}; }
+    res = await fetch(CONFIG.proxyUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone }),
+      signal: ctrl.signal
+    });
+    try{ body = await res.json(); }catch(_){}
   }catch(err){
-    if(err.name === "AbortError") throw new Error(`${step}: request timed out`);
-    if(err instanceof TypeError) throw new Error(`${step}: network/CORS error – request blocked`);
-    throw err;
+    if(err.name === "AbortError") throw new Error("Booking proxy: request timed out");
+    throw new Error("Booking proxy unreachable – check CONFIG.proxyUrl and the Worker's allowed origins");
   }finally{
     clearTimeout(timer);
   }
-}
-
-/* Step 1 — look up the CDP user by phone and return its id
-   e.g. "x1789985305765_M1xfG6ObthARDShdLctOZ" */
-async function lookupUserId(phone){
-  const url = `${CONFIG.lookup.apiBase}/cdp/api/v1/user/${encodeURIComponent(phone)}?bot=${encodeURIComponent(CONFIG.botId)}`;
-  const json = await apiRequest("User lookup", url, {
-    method: "GET",
-    headers: { "Accept": "application/json", "x-api-key": CONFIG.lookup.apiKey }
-  });
-  const id = json && json.data && json.data.id && json.data.id.value;
-  if(!id) throw new Error(`User lookup: no user found for ${phone}`);
-  return id;
-}
-
-/* Step 2 — tag that user as "Booked" */
-async function updateUserTags(cdpId){
-  const url = `${CONFIG.tagging.apiBase}/cdp/api/v1/user/${encodeURIComponent(cdpId)}?bot=${encodeURIComponent(CONFIG.botId)}`;
-  return apiRequest("Tag update", url, {
-    method: "PUT",
-    headers: { "x-api-key": CONFIG.tagging.apiKey, "Content-Type": "application/json" },
-    body: JSON.stringify({ tags: CONFIG.tags })
-  });
-}
-
-/* Runs lookup → tag. Returns the CDP id that was tagged. */
-async function tagUserBooked(phone){
-  const cdpId = await lookupUserId(phone);
-  await updateUserTags(cdpId);
-  return cdpId;
+  if(res.ok && body && body.ok && body.cdpId) return body.cdpId;
+  const step = (body && body.step) || "Booking proxy";
+  const msg = (body && body.error) || `HTTP ${res.status}`;
+  const detail = body && body.detail ? ` – ${body.detail}` : "";
+  throw new Error(`${step}: ${msg}${detail}`);
 }
 
 /* =========================================================
